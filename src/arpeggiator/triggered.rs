@@ -99,7 +99,7 @@ pub struct PatternOnPress<'a> {
     midi_out: &'a OutputDevice,
     channel_out: Channel,
     current_note: Option<Note>,
-    offset_index: usize,
+    offset_index: usize, // Step used by the most recent NoteOn.
     active_offset_note: Option<NoteDetails>,
     offsets: Vec<i8>,
     fixed_velocity: Option<u8>,
@@ -144,11 +144,13 @@ impl<'a> Arpeggiator for PatternOnPress<'a> {
 
                 if self.current_note != Some(n) {
                     self.current_note = Some(n);
-                    status.update_count(self.channel_out, self.count_arpeggios());
                     self.offset_index = 0;
                     status.reset_beat(self.channel_out);
+                } else {
+                    self.offset_index = (self.offset_index + 1) % self.offsets.len();
                 }
 
+                status.update_count(self.channel_out, self.count_arpeggios());
                 self.stop_active()?;
                 let offset = self.offsets[self.offset_index];
                 let target_note = n.step(offset).unwrap_or(n);
@@ -158,9 +160,7 @@ impl<'a> Arpeggiator for PatternOnPress<'a> {
                     n: target_note,
                     v: velocity
                 });
-                self.offset_index += 1;
-                if self.offset_index == self.offsets.len() {
-                    self.offset_index = 0;
+                if self.offset_index + 1 == self.offsets.len() {
                     status.reset_beat(self.channel_out);
                 }
             }
@@ -184,6 +184,81 @@ impl<'a> Arpeggiator for PatternOnPress<'a> {
     }
 
     fn count_arpeggios(&self) -> usize {
-        if self.current_note.is_some() { 1 } else { 0 }
+        usize::from(self.offset_index > 0)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::midi::MidiReceiver;
+    use crate::settings::Settings;
+
+    #[derive(Default)]
+    struct RecordingStatus {
+        counts: Vec<usize>,
+    }
+
+    impl MidiReceiver for RecordingStatus {}
+
+    impl StatusSignal for RecordingStatus {
+        fn update_settings(&mut self, _: Channel, _: &Settings) {}
+
+        fn update_count(&mut self, _: Channel, count: usize) {
+            self.counts.push(count);
+        }
+
+        fn reset_beat(&mut self, _: Channel) {}
+
+        fn waiting_for_midi_connect(&mut self) {}
+
+        fn waiting_for_midi_disconnect(&mut self) {}
+
+        fn waiting_for_midi_clock(&mut self) {}
+    }
+
+    fn note_on(channel: Channel, note: Note) -> MidiMessage<'static> {
+        MidiMessage::NoteOn(channel, note, U7::from_u8_lossy(100))
+    }
+
+    #[test]
+    fn pattern_count_tracks_the_current_step_and_resets_on_note_change() {
+        let output = OutputDevice::open("/dev/null").unwrap();
+        let mut settings = Settings::passthrough();
+        settings.double_notes = Some(vec![0, 12]);
+        let channel = Channel::Ch1;
+        let mut arp = PatternOnPress::new(&output, channel, &settings);
+        let mut status = RecordingStatus::default();
+        let c4 = Note::from_u8_lossy(60);
+        let d4 = Note::from_u8_lossy(62);
+
+        // First press, repeat, change key, repeat, wrap to step zero, repeat.
+        for (note, count) in [(c4, 0), (c4, 1), (d4, 0), (d4, 1), (d4, 0), (d4, 1)] {
+            arp.process(note_on(channel, note), &mut status).unwrap();
+            assert_eq!(arp.count_arpeggios(), count);
+            assert_eq!(status.counts.last(), Some(&count));
+            arp.process(MidiMessage::NoteOff(channel, note, U7::MIN), &mut status).unwrap();
+        }
+
+        arp.process(MidiMessage::Reset, &mut status).unwrap();
+        assert_eq!(arp.count_arpeggios(), 0);
+        assert_eq!(status.counts.last(), Some(&0));
+        assert_eq!(status.counts, vec![0, 1, 0, 1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn single_step_pattern_never_reports_a_nonzero_step() {
+        let output = OutputDevice::open("/dev/null").unwrap();
+        let mut settings = Settings::passthrough();
+        settings.double_notes = Some(vec![0]);
+        let channel = Channel::Ch1;
+        let mut arp = PatternOnPress::new(&output, channel, &settings);
+        let mut status = RecordingStatus::default();
+        let c4 = Note::from_u8_lossy(60);
+
+        arp.process(note_on(channel, c4), &mut status).unwrap();
+        arp.process(note_on(channel, c4), &mut status).unwrap();
+        assert_eq!(arp.count_arpeggios(), 0);
+        assert_eq!(status.counts, vec![0, 0]);
     }
 }
