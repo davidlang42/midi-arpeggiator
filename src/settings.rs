@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use wmidi::{ControlFunction, MidiMessage, Note, U7};
 
@@ -10,7 +11,6 @@ use crate::midi::MidiReceiver;
 use crate::presets::Preset;
 use crate::notename::NoteName;
 
-use serde::Deserialize;
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -24,7 +24,8 @@ pub struct Settings {
     pub presets: Option<Vec<Preset>>,
     pub max_repeats: Option<usize>,
     pub use_pedal: Option<bool>,
-    #[serde(deserialize_with = "deserialize_midi_file", default, rename = "midi_file")]
+    midi_file: Option<PathBuf>,
+    #[serde(skip)]
     pub midi_notes: Option<Vec<MidiNoteEvent>>,
     pub start_key: Option<NoteName>,
     pub stop_key: Option<NoteName>,
@@ -43,6 +44,7 @@ impl Settings {
             presets: None,
             max_repeats: None,
             use_pedal: None,
+            midi_file: None,
             midi_notes: None,
             start_key: None,
             stop_key: None,
@@ -72,7 +74,10 @@ impl Settings {
 
     pub fn _load(file: String) -> Result<Vec<Self>, Box<dyn Error>> {
         let json = fs::read_to_string(&file).map_err(|e| format!("Cannot read from '{}': {}", file, e))?;
-        let settings: Vec<Settings> = serde_json::from_str(&format!("[{}]", json)).map_err(|e| format!("Cannot parse settigs from '{}': {}", file, e))?;
+        let mut settings: Vec<Settings> = serde_json::from_str(&format!("[{}]", json)).map_err(|e| format!("Cannot parse settings from '{}': {}", file, e))?;
+        for entry in &mut settings {
+            entry.load_midi(Path::new(&file))?;
+        }
         Ok(settings)
     }
 }
@@ -98,7 +103,10 @@ impl SettingsWithProgramInfo {
             json.insert(0, '[');
             json.push(']');
         }
-        let settings: Vec<SettingsWithProgramInfo> = serde_json::from_str(&json).map_err(|e| format!("Cannot parse settigs from '{}': {}", file, e))?;
+        let mut settings: Vec<SettingsWithProgramInfo> = serde_json::from_str(&json).map_err(|e| format!("Cannot parse settings from '{}': {}", file, e))?;
+        for entry in &mut settings {
+            entry.settings.load_midi(Path::new(&file))?;
+        }
         Ok(settings)
     }
 
@@ -198,14 +206,25 @@ pub struct MidiNoteEvent {
     pub is_on: bool,
 }
 
-fn deserialize_midi_file<'de, D>(deserializer: D) -> Result<Option<Vec<MidiNoteEvent>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let path: Option<String> = Option::deserialize(deserializer)?;
-    if let Some(p) = path {
-        let bytes = fs::read(&p).map_err(serde::de::Error::custom)?;
-        let smf = midly::Smf::parse(&bytes).map_err(serde::de::Error::custom)?;
+impl Settings {
+    fn load_midi(&mut self, settings_file: &Path) -> Result<(), Box<dyn Error>> {
+        let Some(path) = self.midi_file.take() else {
+            return Ok(());
+        };
+        let local = settings_file.parent().unwrap_or(Path::new("")).join(&path);
+        // Only fall back to a working-directory path if the local file is absent.
+        let (source, bytes) = match fs::read(&local) {
+            Ok(bytes) => (local, bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && local != path => {
+                let bytes = fs::read(&path).map_err(|err| format!(
+                    "Cannot read MIDI file '{}' (also tried '{}'): {}", local.display(), path.display(), err
+                ))?;
+                (path, bytes)
+            }
+            Err(e) => return Err(format!("Cannot read MIDI file '{}': {}", local.display(), e).into()),
+        };
+        let smf = midly::Smf::parse(&bytes)
+            .map_err(|e| format!("Cannot parse MIDI file '{}': {}", source.display(), e))?;
         let file_ppq = match smf.header.timing {
             midly::Timing::Metrical(tpq) => tpq.as_int() as u64,
             _ => 96,
@@ -256,8 +275,31 @@ where
             }
         }
         events.sort_by_key(|e| e.tick);
-        Ok(Some(events))
-    } else {
-        Ok(None)
+        self.midi_notes = Some(events);
+        Ok(())
     }
+}
+
+#[test]
+fn midi_paths_are_relative_to_the_settings_file() {
+    let dir = std::env::temp_dir().join(format!("arpeggiator-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let settings_file = dir.join("settings.json");
+    fs::write(&settings_file, r#"{
+        "pc": 1, "msb": 0, "lsb": 0, "mode": "MidiLoop",
+        "pattern": "Up", "finish_pattern": false, "midi_file": "relative-test.mid"
+    }"#).unwrap();
+    let load = || SettingsWithProgramInfo::load_list(settings_file.to_str().unwrap().into());
+    let midi = dir.join("relative-test.mid");
+    fs::write(&midi, b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x08\0\x90\x3c\x40\0\xff\x2f\0").unwrap();
+    let entries = load().unwrap();
+    let notes = entries[0].settings.midi_notes.as_ref().unwrap();
+    assert_eq!(u8::from(notes[0].velocity), 64);
+
+    fs::write(&midi, b"invalid MIDI").unwrap();
+    let error = load().err().unwrap().to_string();
+    assert!(error.contains("relative-test.mid"));
+    fs::remove_file(midi).unwrap();
+    fs::remove_file(settings_file).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
