@@ -28,7 +28,7 @@ For simplicity, the current CLI interface takes only 1 argument, the path to the
     "max_repeats": 2, // optional, limits how many times an arpeggio loop repeats before stopping
     "use_pedal": true/false, // optional, specifies whether sustain pedal input controls arpeggio hold behavior
     "presets": [], // optional, array of preset chord/arpeggio definitions used by PrerecordedSets and TriggeredChords
-    "midi_file": "path/to/song.mid", // optional string path to a MIDI file (used in MidiLoop mode; parsed into clock ticks at deserialization)
+    "midi_file": "path/to/song.mid", // optional MIDI file for MidiLoop; relative paths are looked up beside the settings file first, then in the working directory if absent
     "start_key": "C4", // optional note name to trigger/resume loop playback in MidiLoop mode (defaults to any key)
     "stop_key": "C4" // optional note name to pause loop playback in MidiLoop mode (defaults to any key)
 }
